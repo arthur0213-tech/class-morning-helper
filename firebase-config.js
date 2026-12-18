@@ -10,9 +10,10 @@ window.FIREBASE_CONFIG = {
 };
 
 // ============================================================
-// Firebase Sync Safety Guard & Auto-Recovery Patch
+// Firebase Sync Safety Guard, Auto-Recovery & Daily Cloud Backup
 // 1. 防止切換班級或新裝置首次載入時，在雲端資料抵達前誤把空白資料覆蓋寫回雲端
 // 2. 若本機 localStorage 仍有完整打卡／聯絡簿紀錄而雲端為空，自動保護並還原回雲端
+// 3. 每次同步到有效資料時，自動在 morning_helper/backups/<班級>/<YYYY-MM-DD> 留存快照（保留 30 天）
 // ============================================================
 (function installFirebaseSyncGuard() {
   if (typeof firebase === 'undefined' || typeof firebase.database !== 'function') return;
@@ -20,6 +21,23 @@ window.FIREBASE_CONFIG = {
 
   const loadedPaths = new Set();
   const hasMeaningfulRemote = new Set();
+  const lastBackupTimeByKey = {};
+  const prunedKeys = new Set();
+  const BACKUP_THROTTLE_MS = 10 * 60 * 1000; // 每班每 10 分鐘最多更新一次當日快照
+  const BACKUP_KEEP_DAYS = 30;
+
+  function getTaiwanDateKey() {
+    try {
+      return new Intl.DateTimeFormat('en-CA', {
+        timeZone: 'Asia/Taipei',
+        year: 'numeric',
+        month: '2-digit',
+        day: '2-digit'
+      }).format(new Date());
+    } catch (e) {
+      return new Date().toISOString().slice(0, 10);
+    }
+  }
 
   function hasMeaningfulDayData(dayObj) {
     if (!dayObj || typeof dayObj !== 'object') return false;
@@ -54,12 +72,81 @@ window.FIREBASE_CONFIG = {
     return JSON.parse(JSON.stringify(obj));
   }
 
+  function saveDailyBackupSnapshot(origRef, classPath, payload) {
+    if (!payload || typeof payload !== 'object' || !hasAnyMeaningfulDaily(payload.daily)) return;
+    const classKey = classPath.replace(/^morning_helper\/classes\//, '');
+    if (!classKey) return;
+
+    const todayKey = getTaiwanDateKey();
+    const throttleKey = classKey + '__' + todayKey;
+    const now = Date.now();
+    if (lastBackupTimeByKey[throttleKey] && (now - lastBackupTimeByKey[throttleKey]) < BACKUP_THROTTLE_MS) {
+      return;
+    }
+    lastBackupTimeByKey[throttleKey] = now;
+
+    const backupPayload = {
+      settings: payload.settings || {},
+      daily: payload.daily || {},
+      activeAssignments: Array.isArray(payload.activeAssignments) ? payload.activeAssignments : [],
+      backedUpAt: now
+    };
+
+    try {
+      origRef('morning_helper/backups/' + classKey + '/' + todayKey).set(backupPayload).catch(function (err) {
+        console.warn('[SyncGuard] Daily backup write failed:', err);
+      });
+
+      if (!prunedKeys.has(classKey)) {
+        prunedKeys.add(classKey);
+        origRef('morning_helper/backups/' + classKey).once('value').then(function (snap) {
+          const all = snap.val();
+          if (!all || typeof all !== 'object') return;
+          const cutoffDate = new Date(Date.now() - BACKUP_KEEP_DAYS * 86400000).toISOString().slice(0, 10);
+          Object.keys(all).forEach(function (dateKey) {
+            if (/^\d{4}-\d{2}-\d{2}$/.test(dateKey) && dateKey < cutoffDate) {
+              origRef('morning_helper/backups/' + classKey + '/' + dateKey).remove().catch(function () {});
+            }
+          });
+        }).catch(function () {});
+      }
+    } catch (e) {
+      console.warn('[SyncGuard] Daily backup error:', e);
+    }
+  }
+
   const origDatabase = firebase.database;
   const wrappedDatabase = function () {
     const db = origDatabase.apply(this, arguments);
     if (!db || db.__refGuardInstalled) return db;
 
     const origRef = db.ref.bind(db);
+
+    // 緊急還原工具：於瀏覽器 Console 執行 restoreMorningHelperBackup('class_103_103', '2026-12-20') 即可還原指定日期快照
+    window.restoreMorningHelperBackup = function (classKey, dateKey) {
+      if (!classKey || !dateKey) {
+        console.warn('用法：restoreMorningHelperBackup("class_103_103", "YYYY-MM-DD")');
+        return Promise.resolve(false);
+      }
+      return origRef('morning_helper/backups/' + classKey + '/' + dateKey).once('value').then(function (snap) {
+        const val = snap.val();
+        if (!val) {
+          console.warn('找不到指定日期的備份快照：', classKey, dateKey);
+          return false;
+        }
+        return origRef('morning_helper/classes/' + classKey).set({
+          settings: val.settings || {},
+          daily: val.daily || {},
+          activeAssignments: Array.isArray(val.activeAssignments) ? val.activeAssignments : [],
+          activeAssignmentsMigrated: true,
+          lastUpdated: Date.now()
+        }).then(function () {
+          console.info('已成功從快照還原至雲端：', classKey, dateKey);
+          return true;
+        });
+      });
+    };
+
     db.ref = function (path) {
       const refObj = origRef.apply(this, arguments);
       if (typeof path !== 'string' || !path.startsWith('morning_helper/classes/')) {
@@ -108,6 +195,7 @@ window.FIREBASE_CONFIG = {
 
                 origSet(mergedVal).then(function () {
                   console.info('[SyncGuard] Rescued local class data and restored to Firebase:', path);
+                  saveDailyBackupSnapshot(origRef, path, mergedVal);
                   if (typeof window.showToast === 'function') {
                     window.showToast('已偵測到本機完整紀錄，自動還原並同步回雲端！', '🛡️');
                   }
@@ -120,6 +208,7 @@ window.FIREBASE_CONFIG = {
 
           if (finalVal && hasAnyMeaningfulDaily(finalVal.daily)) {
             hasMeaningfulRemote.add(path);
+            saveDailyBackupSnapshot(origRef, path, finalVal);
           }
 
           const wrappedSnap = rescued
@@ -144,6 +233,10 @@ window.FIREBASE_CONFIG = {
           console.warn('[SyncGuard] Blocked blank overwrite of existing cloud data:', path);
           if (typeof onComplete === 'function') onComplete(null);
           return Promise.resolve();
+        }
+        if (value && hasAnyMeaningfulDaily(value.daily)) {
+          hasMeaningfulRemote.add(path);
+          saveDailyBackupSnapshot(origRef, path, value);
         }
         return origSet.apply(this, arguments);
       };
